@@ -1,15 +1,7 @@
 # ClassifyDocs
 
-A Docker container that exposes a REST API to classify a document using a large language model (LLM) into a set of predefined categories:
-
- - Acuerdo marco
- - Adjudicación de licitación
- - Albaran / Nota de entrega
- - Contrato
- - Factura
- - Pedido
- - Pliego
- - Quotation / oferta
+A Docker container that exposes a REST API to classify a document using a large language model (LLM).
+The prompt used to categorize can be customized through a test file.
 
 ## Construction and implementation
 
