@@ -1,0 +1,32 @@
+services:
+  classifier:
+    build: .
+    container_name: llm-generic-doc-classifier
+    restart: unless-stopped
+    ports:
+      - "9292:9292"
+    volumes:
+      - ollama_bind:/root/.ollama   # mounting the named volume (bind)
+    environment:
+      - OLLAMA_HOST=http://localhost:11434
+      - OLLAMA_MODEL_NAME=${OLLAMA_MODEL_NAME:-qwen2.5:14b}
+    deploy:
+      resources:
+        limits:
+          memory: 12G
+        reservations:
+          memory: 8G
+    healthcheck:
+      test: [ "CMD", "curl", "-f", "http://localhost:9292/docs" ]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+volumes:
+  ollama_bind:
+    driver: local
+    driver_opts:
+      type: none
+      device: "${USERPROFILE_HOST:-/opt/idol/idol-containers-toolkit/common-files/docker-volumes/generic-doc-classifier}"
+      o: bind
