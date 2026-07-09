@@ -44,7 +44,21 @@ def extract_text_from_file(file_path: str) -> str:
     text = ""
 
     try:
-        if mime == "application/pdf":
+        # Fallback: If Magic doesn't recognize the file type, use the file extension
+        if mime == "application/octet-stream":
+            ext = os.path.splitext(file_path)[1].lower()
+            mime_by_ext = {
+                ".pdf": "application/pdf",
+                ".png": "image/png",
+                ".jpg": "image/jpeg",
+                ".jpeg": "image/jpeg",
+                ".tiff": "image/tiff",
+                ".tif": "image/tiff",
+                ".txt": "text/plain",
+            }
+            mime = mime_by_ext.get(ext, "application/octet-stream")
+            logging.info(f"MIME fallback by extension '{ext}': {mime}")
+        elif mime == "application/pdf":
             # Direct text extraction
             reader = PdfReader(file_path)
             for page in reader.pages:

@@ -1,6 +1,7 @@
 import logging
 import os
 import tempfile
+import urllib.parse
 from typing import Any
 
 from fastapi import FastAPI, UploadFile, File, HTTPException, Request
@@ -263,6 +264,9 @@ async def classify_document(
 ):
     tmp_path = None
     try:
+        # Decode URL-encoded characters in the name (%C3%93 → Ó, etc.)
+        safe_filename = urllib.parse.unquote(file.filename or "document")
+
         # Persist uploaded bytes to a temp file so extract_text_from_file can read MIME type
         with tempfile.NamedTemporaryFile(delete=False, suffix=f"_{file.filename}") as tmp:
             content = await file.read()
