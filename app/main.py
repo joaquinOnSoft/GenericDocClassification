@@ -1,45 +1,299 @@
 import logging
 import os
 import tempfile
+from typing import Any
 
-from fastapi import FastAPI, UploadFile, File, HTTPException
+from fastapi import FastAPI, UploadFile, File, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
 
 from app.utils import extract_text_from_file, classify_text
 
-app = FastAPI(title="Generic Document Classifier API", description="Generic document classifier using a LLM")
 
-@app.post("/generic-doc-classifier/v1/classify")
-async def classify_document(file: UploadFile = File(...)):
+# ---------------------------------------------------------------------------
+# Response models (Swagger documentation)
+# ---------------------------------------------------------------------------
+
+class ClassificationResponse(BaseModel):
+    """Successful classification result returned by the LLM."""
+
+    classification: str = Field(
+        ...,
+        description="Document category assigned by the model. One of: `stf_contract`, `gf_contract`.",
+        examples=["stf_contract"],
+    )
+    metadata: dict[str, Any] = Field(
+        default_factory=dict,
+        description=(
+            "Flat key-value object with metadata extracted from the document. "
+            "Fields depend on the classification:\n"
+            "- **stf_contract**: borrower, guarantor, financing_institution_lender, agent, "
+            "total_debt_amount, tranche_amount, tranche_start, tranche_end_maturity_date, "
+            "signature_date, reference_interest_rate, interest_rate_margin, etc.\n"
+            "- **gf_contract**: currency, applicable_law, floor, fee_rate, exporter, importer, "
+            "eca_product, cari_cirr_rate, cari_margin, cari_number, etc.\n\n"
+            "Only fields explicitly present in the document are included. "
+            "Missing fields are omitted rather than set to null."
+        ),
+        examples=[
+            {
+                "borrower": "Mi Compañía A S.L.",
+                "guarantor": "Mi Garante A S.L.; Mi Garante B S.L.",
+                "total_debt_amount": 5000000.0,
+                "tranche_start": "2024-01-01",
+                "tranche_end_maturity_date": "2029-12-31",
+                "signature_date": "2024-03-15",
+                "reference_interest_rate": "EURIBOR 3M",
+                "interest_rate_margin": 2.5,
+            }
+        ],
+    )
+
+    model_config = {
+        "json_schema_extra": {
+            "examples": [
+                {
+                    "classification": "stf_contract",
+                    "metadata": {
+                        "borrower": "Mi Compañía A S.L.",
+                        "guarantor": "Mi Garante A S.L.; Mi Garante B S.L.",
+                        "total_debt_amount": 5000000.0,
+                        "tranche_start": "2024-01-01",
+                        "tranche_end_maturity_date": "2029-12-31",
+                        "signature_date": "2024-03-15",
+                        "reference_interest_rate": "EURIBOR 3M",
+                        "interest_rate_margin": 2.5,
+                    },
+                },
+                {
+                    "classification": "gf_contract",
+                    "metadata": {
+                        "currency": "EUR",
+                        "applicable_law": "Spain",
+                        "floor": 1.8,
+                        "fee_rate": 3.8,
+                        "cari_cirr_rate": 0.7,
+                        "cari_margin": 0.9,
+                        "cari_number": 52999,
+                    },
+                },
+            ]
+        }
+    }
+
+
+class ErrorResponse(BaseModel):
+    """Error body for 400 and 500 responses."""
+
+    detail: str = Field(
+        ...,
+        description="Human-readable error message.",
+        examples=["It was not possible to extract enough text from the document"],
+    )
+
+
+class ValidationErrorDetail(BaseModel):
+    loc: list[str | int] = Field(..., description="Path to the invalid field in the request.")
+    msg: str = Field(..., description="Validation error message.")
+    type: str = Field(..., description="Pydantic error type code.")
+
+
+class ValidationErrorResponse(BaseModel):
+    """422 body returned when FastAPI/Pydantic request validation fails."""
+
+    detail: list[ValidationErrorDetail]
+
+    model_config = {
+        "json_schema_extra": {
+            "examples": [
+                {
+                    "detail": [
+                        {
+                            "loc": ["body", "file"],
+                            "msg": "field required",
+                            "type": "value_error.missing",
+                        }
+                    ]
+                }
+            ]
+        }
+    }
+
+
+# ---------------------------------------------------------------------------
+# App
+# ---------------------------------------------------------------------------
+
+app = FastAPI(
+    title="Generic Document Classifier API",
+    description=(
+        "REST API that classifies financial and legal documents using a local LLM "
+        "(Ollama / Qwen2.5) and extracts structured metadata from them.\n\n"
+        "## Document categories\n"
+        "- **`stf_contract`** — Investment Banking & Finance: syndicated loans, acquisition finance, "
+        "structured finance, debt issuance, borrower/guarantor structures, covenants, hedging.\n"
+        "- **`gf_contract`** — Global Transaction Banking: framework agreements for payments, "
+        "collections, cash management, trade finance, export credit (ECA/CARI).\n\n"
+        "## Supported file formats\n"
+        "- **PDF** — direct text extraction; OCR fallback via Tesseract for scanned documents.\n"
+        "- **Images** — OCR via Tesseract (PNG, JPG, TIFF, BMP).\n"
+        "- **Plain text** — UTF-8 `.txt` files.\n\n"
+        "## How to call the API\n"
+        "Send a `multipart/form-data` POST to `/generic-doc-classifier/v1/classify` "
+        "with a single field named **`file`**. "
+        "Using `application/json` will return `422 Unprocessable Entity`."
+    ),
+    version="1.0.0",
+    contact={"name": "SenecaAI"},
+    license_info={"name": "Private — Internal Use Only"},
+)
+
+
+# ---------------------------------------------------------------------------
+# Exception handlers
+# ---------------------------------------------------------------------------
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
     """
-    POST endpoint to classify a document and extract its metadata.
-    It receives a file and returns the category and metadata (extracted by the LLM).
+    Log 422 validation errors to stdout so they appear in `docker logs`,
+    then return the standard FastAPI error body.
     """
+    logging.error(f"422 Validation error [{request.method} {request.url}]: {exc.errors()}")
+    return JSONResponse(status_code=422, content={"detail": exc.errors()})
+
+
+# ---------------------------------------------------------------------------
+# Endpoints
+# ---------------------------------------------------------------------------
+
+@app.post(
+    "/generic-doc-classifier/v1/classify",
+    response_model=ClassificationResponse,
+    summary="Classify a document and extract its metadata",
+    description=(
+        "Receives a document file, extracts its text, and sends it to the local LLM "
+        "for classification and metadata extraction.\n\n"
+        "**Processing pipeline:**\n"
+        "1. File saved to a temporary path inside the container.\n"
+        "2. Text extracted: direct PDF parsing → OCR fallback for scanned PDFs → Tesseract for images.\n"
+        "3. Extracted text sent to Ollama (`qwen2.5`) with a structured prompt.\n"
+        "4. LLM response validated against the `ClassificationResult` Pydantic schema and returned.\n\n"
+        "**Request format:** `multipart/form-data` with a field named `file`. "
+        "Sending `application/json` returns `422`."
+    ),
+    responses={
+        200: {
+            "description": "Document classified successfully.",
+            "model": ClassificationResponse,
+        },
+        400: {
+            "description": (
+                "Document could not be processed:\n"
+                "- File is empty or corrupt.\n"
+                "- Text extraction returned fewer than 20 characters "
+                "(scanned document with poor OCR quality)."
+            ),
+            "model": ErrorResponse,
+            "content": {
+                "application/json": {
+                    "examples": {
+                        "empty_text": {
+                            "summary": "Not enough text extracted",
+                            "value": {
+                                "detail": "It was not possible to extract enough text from the document"
+                            },
+                        }
+                    }
+                }
+            },
+        },
+        422: {
+            "description": (
+                "Request validation failed:\n"
+                "- `file` field missing from the request.\n"
+                "- Wrong `Content-Type` (must be `multipart/form-data`).\n"
+                "- Field name does not match `file` exactly."
+            ),
+            "model": ValidationErrorResponse,
+        },
+        500: {
+            "description": "Internal error during text extraction or LLM classification.",
+            "model": ErrorResponse,
+            "content": {
+                "application/json": {
+                    "examples": {
+                        "llm_error": {
+                            "summary": "Ollama error",
+                            "value": {"detail": "Classification error with Ollama: connection refused"},
+                        }
+                    }
+                }
+            },
+        },
+    },
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {
+                "multipart/form-data": {
+                    "schema": {
+                        "type": "object",
+                        "required": ["file"],
+                        "properties": {
+                            "file": {
+                                "type": "string",
+                                "format": "binary",
+                                "description": (
+                                    "Document to classify. "
+                                    "Accepted formats: PDF, PNG, JPG, TIFF, TXT. "
+                                    "Recommended maximum size: 50 MB."
+                                ),
+                            }
+                        },
+                    }
+                }
+            },
+        }
+    },
+)
+async def classify_document(
+    file: UploadFile = File(..., description="Document to classify (PDF, image, or plain text)."),
+):
     tmp_path = None
     try:
-        # Save the file temporarily
+        # Persist uploaded bytes to a temp file so extract_text_from_file can read MIME type
         with tempfile.NamedTemporaryFile(delete=False, suffix=f"_{file.filename}") as tmp:
             content = await file.read()
             tmp.write(content)
             tmp_path = tmp.name
 
-        # Extract text from the file (supports PDF, images and plain text)
+        # Extract text (PDF direct → OCR fallback → image OCR → plain text)
         texto = extract_text_from_file(tmp_path)
         if not texto or len(texto.strip()) < 20:
-            raise HTTPException(status_code=400, detail="It was not possible to extract enough text from the document")
+            raise HTTPException(
+                status_code=400,
+                detail="It was not possible to extract enough text from the document",
+            )
 
-        # Classify and extract dates using the LLM
+        # Classify and extract metadata via LLM
         llm_result = classify_text(file.filename, texto)
-
         return llm_result
+
     except HTTPException:
         raise
     except Exception as e:
-        logging.exception("Classification error")
+        logging.exception("Unhandled classification error")
         raise HTTPException(status_code=500, detail=str(e))
     finally:
-        # Clear temporary files
         if tmp_path and os.path.exists(tmp_path):
             os.unlink(tmp_path)
+
+
+# ---------------------------------------------------------------------------
+# Local dev entry point (Docker uses entrypoint.sh instead)
+# ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
     import uvicorn
