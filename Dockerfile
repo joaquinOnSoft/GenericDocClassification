@@ -15,7 +15,8 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir --break-system-packages -r requirements.txt
 COPY app/ ./app
-COPY scripts/ ./scripts/
+COPY scripts/ ./scripts
+RUN chmod 766 ./scripts/entrypoint.sh
 
 EXPOSE 11434 9292
 ENTRYPOINT ["./scripts/entrypoint.sh"]
