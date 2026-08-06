@@ -1,6 +1,6 @@
 pydantic
-fastapi==0.139.0
-uvicorn[standard]==0.50.2
+fastapi==0.141.1
+uvicorn[standard]==0.52.1
 python-multipart==0.0.32
 ollama==0.6.2
 pypdf==6.14.2

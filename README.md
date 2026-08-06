@@ -52,7 +52,12 @@ when the container is up.
 #  Example using curl 
 curl -X POST "http://127.0.0.1:9292/generic-doc-classifier/v1/classify" -F "file=@/path/to/your/document.pdf"
 
+# Windows example
 curl -X POST "http://127.0.0.1:9292/generic-doc-classifier/v1/classify"  -F "file=@C:\temp\Loan-29122025.pdf"
+
+
+#Linux example
+    curl -X POST "http://127.0.0.1:9292/generic-doc-classifier/v1/classify"  -F "file=@/tmp/test.pdf"
 ```
 
 # Application Architecture: Document Classifier API

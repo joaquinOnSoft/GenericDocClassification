@@ -8,6 +8,9 @@ services:
     volumes:
       - ollama_bind:/root/.ollama   # mounting the named volume (bind)
     environment:
+      - OLLAMA_NUM_PARALLEL=1
+      - OLLAMA_MAX_LOADED_MODELS=1
+      - OLLAMA_KEEP_ALIVE=24h
       - OLLAMA_HOST=http://localhost:11434
       - OLLAMA_MODEL_NAME=${OLLAMA_MODEL_NAME:-qwen2.5:14b}
     deploy:

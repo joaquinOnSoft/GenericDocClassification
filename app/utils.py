@@ -30,6 +30,15 @@ class ClassificationResult(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
+class ClassificationOnlyResult(BaseModel):
+    """
+    Schema for the lightweight, metadata-free classification call used by
+    the v2 pipeline (prompt-classification.txt) to identify the contract
+    type before processing it block by block.
+    """
+    classification: Literal["stf_contract", "gf_contract"]
+
+
 # ---------------------------------------------------------------------------
 # Text extraction
 # ---------------------------------------------------------------------------
@@ -93,6 +102,93 @@ def extract_text_from_file(file_path: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Page-aware extraction (used by the v2 pipeline only)
+# ---------------------------------------------------------------------------
+
+def _resolve_mime(file_path: str) -> str:
+    """Shared MIME resolution logic (magic + extension fallback)."""
+    mime = magic.from_file(file_path, mime=True)
+    if mime == "application/octet-stream":
+        ext = os.path.splitext(file_path)[1].lower()
+        mime_by_ext = {
+            ".pdf": "application/pdf",
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".tiff": "image/tiff",
+            ".tif": "image/tiff",
+            ".txt": "text/plain",
+        }
+        mime = mime_by_ext.get(ext, "application/octet-stream")
+        logging.info(f"MIME fallback by extension '{ext}': {mime}")
+    return mime
+
+
+def get_page_count(file_path: str) -> int:
+    """
+    Return the number of pages of a document WITHOUT extracting its text
+    (cheap — used to decide whether the v2 pipeline can take the v1
+    shortcut). PDFs report their real page count; any other supported
+    format (image, plain text) is treated as a single page.
+    """
+    mime = _resolve_mime(file_path)
+
+    if mime == "application/pdf":
+        try:
+            return len(PdfReader(file_path).pages)
+        except Exception as e:
+            logging.error(f"Error counting PDF pages for {file_path}: {e}")
+            return 1
+
+    return 1
+
+
+def extract_pages_from_file(file_path: str) -> list[str]:
+    """
+    Extract text from a document as a list of per-page strings.
+
+    - PDF: one element per page (direct extraction; falls back to
+      per-page OCR if the document has no selectable text at all, i.e. a
+      scanned PDF).
+    - Image / plain text: the whole document is a single "page".
+
+    Only called for documents above the v2 block-processing threshold, to
+    avoid paying the (possibly expensive, OCR-based) per-page extraction
+    cost on short documents.
+    """
+    mime = _resolve_mime(file_path)
+    pages: list[str] = []
+
+    try:
+        if mime == "application/pdf":
+            reader = PdfReader(file_path)
+            pages = [(page.extract_text() or "") for page in reader.pages]
+
+            if not any(p.strip() for p in pages):
+                logging.info("PDF with no selectable text — applying OCR per page")
+                images = convert_from_path(file_path)
+                pages = [pytesseract.image_to_string(img, lang="spa+eng") for img in images]
+
+        elif mime.startswith("image/"):
+            img = Image.open(file_path)
+            pages = [pytesseract.image_to_string(img, lang="spa+eng")]
+
+        elif mime == "text/plain":
+            with open(file_path, "r", encoding="utf-8") as f:
+                pages = [f.read()]
+
+        else:
+            logging.warning(f"Unsupported MIME type '{mime}' — attempting OCR fallback")
+            pages = [pytesseract.image_to_string(Image.open(file_path), lang="spa+eng")]
+
+    except Exception as e:
+        logging.error(f"Error extracting pages from {file_path}: {e}")
+        return []
+
+    return [p.strip() for p in pages]
+
+
+# ---------------------------------------------------------------------------
 # Response cleanup (safety net — normally not needed when format= is used)
 # ---------------------------------------------------------------------------
 
@@ -143,6 +239,30 @@ def load_prompt_from_file(filename: str = "prompt.txt") -> str:
 
 
 # ---------------------------------------------------------------------------
+# Generic Ollama call wrapper (shared by classify_text and the v2 pipeline)
+# ---------------------------------------------------------------------------
+
+def call_ollama(prompt: str, format_schema: dict | str | None = None, temperature: float = 0.0) -> str:
+    """
+    Thin wrapper around ollama.generate() that returns the raw response text.
+
+    format_schema can be:
+        - a JSON schema dict (e.g. SomeModel.model_json_schema()) to force a
+          fixed structure,
+        - the literal string "json" for generic JSON-mode (structure not
+          enforced, only "must be valid JSON"),
+        - None for free-form text.
+    """
+    response = ollama.generate(
+        model=os.getenv("OLLAMA_MODEL_NAME", "qwen2.5:14b"),
+        prompt=prompt,
+        format=format_schema,
+        options={"temperature": temperature},
+    )
+    return response.get("response", "").strip()
+
+
+# ---------------------------------------------------------------------------
 # LLM classification
 # ---------------------------------------------------------------------------
 
@@ -172,14 +292,7 @@ def classify_text(filename: str, text: str) -> dict:
         """
 
     try:
-        response = ollama.generate(
-            model=os.getenv("OLLAMA_MODEL_NAME", "qwen2.5:14b"),
-            prompt=prompt,
-            format=ClassificationResult.model_json_schema(),
-            options={"temperature": 0.0},
-        )
-
-        raw = response.get("response", "").strip()
+        raw = call_ollama(prompt, format_schema=ClassificationResult.model_json_schema())
         if not raw:
             logging.error("Empty response from Ollama")
             return {"classification": "error", "metadata": {}}
